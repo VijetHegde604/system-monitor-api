@@ -13,31 +13,44 @@ A lightweight Python HTTP service that exposes basic host system metrics as JSON
 
 ## Requirements
 
-- Python 3.8 or newer
-- [`psutil`](https://pypi.org/project/psutil/)
+- Nix with flakes enabled
 - A Linux/macOS/Unix-like environment is recommended for full metric support
 
 > Temperature sensor data depends on operating system and hardware support. If no sensors are available, `temperature_c` is returned as `null`.
 
 ## Installation
 
-Clone the repository and install the Python dependency:
+Clone the repository. Nix provides Python and `psutil`, so no virtual environment
+or pip installation is needed:
 
 ```bash
 git clone <repository-url>
 cd system-monitor-api
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install psutil
 ```
 
 ## Usage
 
-Start the API server:
+Start the API server with the flake:
 
 ```bash
+nix run
+```
+
+For an interactive development shell with the same Python and `psutil` runtime:
+
+```bash
+nix develop
 python system-monitor.py
 ```
+
+To install or update the NixOS systemd service defined in `~/nixos-config`,
+rebuild the server configuration after pulling the updated config:
+
+```bash
+sudo nixos-rebuild switch --flake ~/nixos-config#nix-server
+```
+
+The service uses Nix-provided Python and `psutil`; it does not use a `.venv`.
 
 By default, the service listens on all interfaces on port `8000` and exposes metrics at:
 
