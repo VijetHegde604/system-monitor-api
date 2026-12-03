@@ -1,39 +1,66 @@
+
 #!/usr/bin/env python3
+
 import json
 import socket
 import subprocess
 import threading
 import time
+import logging
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import psutil
 
 PORT = 8000
+
 BOOT_TIME = psutil.boot_time()
 
 metrics = {}
 
+# ---------------------------
+# Logging
+# ---------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+
+logger = logging.getLogger("sys-monitor-api")
+
+
+# ---------------------------
+# Helpers
+# ---------------------------
 
 def format_duration(total_seconds):
-    """Return a concise, human-readable representation of a duration."""
     total_seconds = max(0, int(total_seconds))
-    days, remainder = divmod(total_seconds, 86_400)
-    hours, remainder = divmod(remainder, 3_600)
+
+    days, remainder = divmod(total_seconds, 86400)
+    hours, remainder = divmod(remainder, 3600)
     minutes, seconds = divmod(remainder, 60)
 
     parts = []
+
     if days:
         parts.append(f"{days} day{'s' if days != 1 else ''}")
+
     if hours or parts:
         parts.append(f"{hours} hour{'s' if hours != 1 else ''}")
+
     if minutes or parts:
         parts.append(f"{minutes} minute{'s' if minutes != 1 else ''}")
+
     parts.append(f"{seconds} second{'s' if seconds != 1 else ''}")
+
     return ", ".join(parts)
 
 
+# ---------------------------
+# OS Age
+# ---------------------------
+
 def get_root_filesystem_birth_time():
-    """Return the root filesystem creation timestamp, when GNU stat provides it."""
     try:
         result = subprocess.run(
             ["stat", "-c", "%W", "/"],
@@ -41,134 +68,285 @@ def get_root_filesystem_birth_time():
             check=False,
             text=True,
         )
-    except OSError:
-        return None
-    try:
-        birth_time = int(result.stdout.strip())
-    except ValueError:
-        return None
 
-    # GNU stat reports -1 when the filesystem does not expose a birth time.
-    return birth_time if birth_time > 0 else None
+        birth_time = int(result.stdout.strip())
+
+        return birth_time if birth_time > 0 else None
+
+    except (OSError, ValueError):
+        return None
 
 
 ROOT_FILESYSTEM_BIRTH_TIME = get_root_filesystem_birth_time()
 
 
 def get_os_age():
-    """Return the OS age in whole days based on the root filesystem birth time."""
     if ROOT_FILESYSTEM_BIRTH_TIME is None:
         return None
 
-    elapsed_seconds = max(0, int(time.time()) - ROOT_FILESYSTEM_BIRTH_TIME)
-    return f"{elapsed_seconds // 86_400} days"
+    elapsed_seconds = max(
+        0,
+        int(time.time()) - ROOT_FILESYSTEM_BIRTH_TIME
+    )
+
+    return f"{elapsed_seconds // 86400} days"
 
 
 # ---------------------------
-# Detect active interface
+# Network Interface Detection
 # ---------------------------
+
 def get_active_interface():
-    stats = psutil.net_if_stats()
-    for iface, data in stats.items():
-        if data.isup and iface != "lo":
-            return iface
-    return "eth0"
+    try:
+        result = subprocess.run(
+            ["ip", "route", "get", "1.1.1.1"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+
+        parts = result.stdout.split()
+
+        if "dev" not in parts:
+            raise ValueError("No network interface found in route")
+
+        interface = parts[parts.index("dev") + 1]
+
+        logger.info(
+            "Selected network interface: %s",
+            interface,
+        )
+
+        return interface
+
+    except (
+        subprocess.SubprocessError,
+        OSError,
+        ValueError,
+        IndexError,
+    ) as error:
+
+        logger.error(
+            "Failed to detect active network interface: %s",
+            error,
+        )
+
+        return None
 
 
 INTERFACE = get_active_interface()
-print("Monitoring Interface:", INTERFACE)
 
 
 # ---------------------------
 # Temperature
 # ---------------------------
+
 def get_temperature():
-    temps = psutil.sensors_temperatures()
-    if not temps:
+    try:
+        temps = psutil.sensors_temperatures()
+
+        if not temps:
+            return None
+
+        for name in temps:
+            if temps[name]:
+                return round(temps[name][0].current, 1)
+
         return None
 
-    for name in temps:
-        if temps[name]:
-            return round(temps[name][0].current, 1)
-
-    return None
+    except (OSError, AttributeError):
+        return None
 
 
 # ---------------------------
-# Background sampler (1s)
+# Network Sampler
 # ---------------------------
+
 previous_net = psutil.net_io_counters(pernic=True)
+previous_net_time = time.monotonic()
 
 
 def sampler():
-    global metrics, previous_net
+    global metrics
+    global previous_net
+    global previous_net_time
+    global INTERFACE
+
+    logger.info("System monitoring sampler started")
 
     while True:
-        cpu = psutil.cpu_percent()
-        mem = psutil.virtual_memory()
-        disk = psutil.disk_usage("/")
+        try:
+            cpu = psutil.cpu_percent()
 
-        uptime = int(time.time() - BOOT_TIME)
+            mem = psutil.virtual_memory()
 
-        # ---- Network speed ----
-        net = psutil.net_io_counters(pernic=True)
+            disk = psutil.disk_usage("/")
 
-        if INTERFACE in net:
-            rx_diff = net[INTERFACE].bytes_recv - previous_net[INTERFACE].bytes_recv
-            tx_diff = net[INTERFACE].bytes_sent - previous_net[INTERFACE].bytes_sent
+            uptime = int(time.time() - BOOT_TIME)
 
-            download = (rx_diff * 8) / (1024 * 1024)
-            upload = (tx_diff * 8) / (1024 * 1024)
-        else:
-            download = upload = 0
+            # ---- Network Speed ----
 
-        previous_net = net
+            now = time.monotonic()
 
-        metrics = {
-            "hostname": socket.gethostname(),
-            "cpu_percent": cpu,
-            "cpu_cores": psutil.cpu_count(),
-            "memory_percent": mem.percent,
-            "memory_used_gb": round(mem.used / (1024**3), 2),
-            "memory_total_gb": round(mem.total / (1024**3), 2),
-            "disk_percent": disk.percent,
-            "disk_used_gb": round(disk.used / (1024**3), 2),
-            "disk_total_gb": round(disk.total / (1024**3), 2),
-            "temperature_c": get_temperature(),
-            "load_avg": round(psutil.getloadavg()[0], 2),
-            "uptime_seconds": uptime,
-            "uptime": format_duration(uptime),
-            "os_age": get_os_age(),
-            "download_speed_mbps": round(download, 2),
-            "upload_speed_mbps": round(upload, 2),
-            "timestamp": int(time.time()),
-        }
+            net = psutil.net_io_counters(pernic=True)
 
-        time.sleep(1)
+            elapsed = now - previous_net_time
+
+            download = 0.0
+            upload = 0.0
+
+            # Re-detect if interface is unavailable
+            if not INTERFACE or INTERFACE not in net:
+                new_interface = get_active_interface()
+
+                if new_interface != INTERFACE:
+                    logger.info(
+                        "Network interface changed: %s -> %s",
+                        INTERFACE,
+                        new_interface,
+                    )
+
+                INTERFACE = new_interface
+
+            if (
+                INTERFACE
+                and INTERFACE in net
+                and INTERFACE in previous_net
+                and elapsed > 0
+            ):
+
+                rx_diff = (
+                    net[INTERFACE].bytes_recv
+                    - previous_net[INTERFACE].bytes_recv
+                )
+
+                tx_diff = (
+                    net[INTERFACE].bytes_sent
+                    - previous_net[INTERFACE].bytes_sent
+                )
+
+                # Prevent negative speeds after interface resets
+                rx_diff = max(0, rx_diff)
+                tx_diff = max(0, tx_diff)
+
+                download = (
+                    rx_diff * 8
+                ) / (elapsed * 1024 * 1024)
+
+                upload = (
+                    tx_diff * 8
+                ) / (elapsed * 1024 * 1024)
+
+            previous_net = net
+            previous_net_time = now
+
+            # ---- Metrics ----
+
+            metrics = {
+                "hostname": socket.gethostname(),
+
+                "cpu_percent": cpu,
+                "cpu_cores": psutil.cpu_count(),
+
+                "memory_percent": mem.percent,
+                "memory_used_gb": round(mem.used / (1024 ** 3), 2),
+                "memory_total_gb": round(mem.total / (1024 ** 3), 2),
+
+                "disk_percent": disk.percent,
+                "disk_used_gb": round(disk.used / (1024 ** 3), 2),
+                "disk_total_gb": round(disk.total / (1024 ** 3), 2),
+
+                "temperature_c": get_temperature(),
+
+                "load_avg": round(psutil.getloadavg()[0], 2),
+
+                "uptime_seconds": uptime,
+                "uptime": format_duration(uptime),
+
+                "os_age": get_os_age(),
+
+                "network_interface": INTERFACE,
+                "download_speed_mbps": round(download, 2),
+                "upload_speed_mbps": round(upload, 2),
+
+                "timestamp": int(time.time()),
+            }
+
+            time.sleep(1)
+
+        except Exception:
+            logger.exception("Error in monitoring sampler")
+            time.sleep(1)
 
 
 # ---------------------------
 # HTTP Handler
 # ---------------------------
+
 class InfoHandler(BaseHTTPRequestHandler):
+
     def do_GET(self):
+
         if self.path == "/info":
+
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+
+            self.send_header(
+                "Content-Type",
+                "application/json"
+            )
+
+            self.send_header(
+                "Access-Control-Allow-Origin",
+                "*"
+            )
+
             self.end_headers()
 
-            self.wfile.write(json.dumps(metrics).encode())
+            self.wfile.write(
+                json.dumps(metrics).encode()
+            )
+
         else:
+
             self.send_response(404)
+
             self.end_headers()
 
+    def log_message(self, format, *args):
+        return
+
 
 # ---------------------------
-# Run server
+# Run Server
 # ---------------------------
+
 if __name__ == "__main__":
-    threading.Thread(target=sampler, daemon=True).start()
 
-    server = HTTPServer(("", PORT), InfoHandler)
-    print(f"Serving on :{PORT}/info")
-    server.serve_forever()
+    logger.info("Starting System Monitor API")
+
+    logger.info("Hostname: %s", socket.gethostname())
+
+    logger.info("Monitoring interface: %s", INTERFACE)
+
+    threading.Thread(
+        target=sampler,
+        daemon=True
+    ).start()
+
+    server = HTTPServer(
+        ("0.0.0.0", PORT),
+        InfoHandler
+    )
+
+    logger.info("API listening on port %s", PORT)
+
+    try:
+        server.serve_forever()
+
+    except KeyboardInterrupt:
+        logger.info("Shutting down System Monitor API")
+
+    finally:
+        server.server_close()
