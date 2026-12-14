@@ -149,13 +149,37 @@ def get_temperature():
         if not temps:
             return None
 
-        for name in temps:
-            if temps[name]:
-                return round(temps[name][0].current, 1)
+        cpu_readings = []
+        fallback_readings = []
+
+        for name, entries in temps.items():
+            for entry in entries:
+                current = entry.current
+                if current is None:
+                    continue
+
+                label = entry.label or ""
+                sensor = f"{name} {label}".lower()
+                reading = float(current)
+
+                # Prefer CPU package/core sensors over generic ACPI or board
+                # zones, which are often the first (but not most useful) entry.
+                if any(token in sensor for token in (
+                    "coretemp", "k10temp", "cpu", "package", "tctl", "tdie",
+                )):
+                    cpu_readings.append(reading)
+                else:
+                    fallback_readings.append(reading)
+
+        if cpu_readings:
+            return round(max(cpu_readings), 1)
+
+        if fallback_readings:
+            return round(fallback_readings[0], 1)
 
         return None
 
-    except (OSError, AttributeError):
+    except (OSError, AttributeError, TypeError, ValueError):
         return None
 
 
