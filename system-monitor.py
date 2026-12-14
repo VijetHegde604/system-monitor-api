@@ -149,7 +149,8 @@ def get_temperature():
         if not temps:
             return None
 
-        cpu_readings = []
+        core_readings = []
+        package_readings = []
         fallback_readings = []
 
         for name, entries in temps.items():
@@ -162,17 +163,23 @@ def get_temperature():
                 sensor = f"{name} {label}".lower()
                 reading = float(current)
 
-                # Prefer CPU package/core sensors over generic ACPI or board
-                # zones, which are often the first (but not most useful) entry.
-                if any(token in sensor for token in (
+                # Per-core readings give a useful overall CPU temperature when
+                # averaged. Package/control readings are the fallback on CPUs
+                # that do not expose individual core temperatures.
+                if "core" in sensor:
+                    core_readings.append(reading)
+                elif any(token in sensor for token in (
                     "coretemp", "k10temp", "cpu", "package", "tctl", "tdie",
                 )):
-                    cpu_readings.append(reading)
+                    package_readings.append(reading)
                 else:
                     fallback_readings.append(reading)
 
-        if cpu_readings:
-            return round(max(cpu_readings), 1)
+        if core_readings:
+            return round(sum(core_readings) / len(core_readings), 1)
+
+        if package_readings:
+            return round(max(package_readings), 1)
 
         if fallback_readings:
             return round(fallback_readings[0], 1)

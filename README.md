@@ -105,7 +105,7 @@ Returns the latest sampled host metrics.
 | `disk_percent` | number | Percentage of root filesystem storage used. |
 | `disk_used_gb` | number | Used root filesystem storage in GiB. |
 | `disk_total_gb` | number | Total root filesystem storage in GiB. |
-| `temperature_c` | number or null | First available sensor temperature in Celsius, or `null` when unavailable. |
+| `temperature_c` | number or null | Average of available per-core CPU temperatures in Celsius. If per-core readings are unavailable, uses a CPU package/control sensor, then the first available sensor; `null` when no readings are available. |
 | `load_avg` | number | One-minute system load average. |
 | `uptime_seconds` | integer | Seconds since the system booted. |
 | `uptime` | string | Human-readable time since the system booted. |
